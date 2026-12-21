@@ -365,4 +365,218 @@ class AppPilotFirebaseBridge(
                 RemoteService.instance?.applyKioskMode(desired)
                 if (RemoteService.instance == null) reportKioskStatus(desired, if (desired) "Kiosk saved; waiting for Accessibility Service" else "Kiosk OFF")
             }
-            override fun onCancelled(error: DatabaseError) { setStatus("Kiosk swit}
+            override fun onCancelled(error: DatabaseError) { setStatus("Kiosk switch error: ${error.message}") }
+        }
+        deviceRef.child("kioskEnabled").addValueEventListener(kioskListener!!)
+    }
+
+    private fun listenFeature4() {
+        feature4Listener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                val enabled = snapshot.getValue(Boolean::class.java) == true
+                if (enabled && AppPilotPrefs.physicalBlockRecoveryOverride(context)) return
+                if (!enabled) AppPilotPrefs.clearPhysicalBlockRecoveryOverride(context)
+                AppPilotPrefs.setPhysicalBlockEnabled(context, enabled)
+                RemoteService.instance?.refreshPhysicalBlock()
+            }
+            override fun onCancelled(error: DatabaseError) { setStatus("Feature 4 sync error: ${error.message}") }
+        }
+        deviceRef.child("feature4Enabled").addValueEventListener(feature4Listener!!)
+    }
+
+    private fun listenVersionedConfiguration() {
+        val ref = root.child("configurations").child(id)
+        configurationListener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                val revision = snapshot.child("revision").getValue(Long::class.java) ?: return
+                val applied = appliedConfigPrefs.getLong("revision", 0L)
+                if (revision <= applied) {
+                    Feature7TaskEngine.update(context, snapshot.child("feature7Tasks"))
+                    return
+                }
+                val targets = snapshot.child("targets")
+                targets.child("feature1").getValue(String::class.java)?.let { AppPilotPrefs.setDetectionTarget(context, it) }
+                targets.child("feature2").getValue(String::class.java)?.let { AppPilotPrefs.setAutomationTarget(context, it) }
+                targets.child("feature3").getValue(String::class.java)?.let { AppPilotPrefs.setRemoteTarget(context, it) }
+                targets.child("feature4").getValue(String::class.java)?.let { AppPilotPrefs.setPhysicalBlockTarget(context, it) }
+                targets.child("feature5").getValue(String::class.java)?.let { AppPilotPrefs.setFormTarget(context, it) }
+                targets.child("feature6").getValue(String::class.java)?.let { AppPilotPrefs.setAccessibilityTarget(context, it) }
+                targets.child("feature8").getValue(String::class.java)?.let { AppPilotPrefs.setFeature8Target(context, it) }
+                targets.child("feature9").getValue(String::class.java)?.let { AppPilotPrefs.setFeature9Target(context, it) }
+                targets.child("kiosk").getValue(String::class.java)?.let { AppPilotPrefs.setKioskTarget(context, it) }
+                snapshot.child("featureFlags").children.forEach { child ->
+                    val key = child.key ?: return@forEach
+                    child.getValue(Boolean::class.java)?.let { applyFlag(key, it) }
+                }
+                snapshot.child("websites").children.forEach { child ->
+                    val pkg = (child.key ?: return@forEach).replace(",", ".")
+                    val url = child.getValue(String::class.java)?.trim().orEmpty()
+                    if (url.startsWith("https://") || url.startsWith("http://")) AppPilotPrefs.setWebsiteOverride(context, pkg, url) else AppPilotPrefs.clearWebsiteOverride(context, pkg)
+                }
+                Feature7TaskEngine.update(context, snapshot.child("feature7Tasks"))
+                val persisted = appliedConfigPrefs.edit().putLong("revision", revision).commit()
+                if (!persisted) {
+                    ref.child("acknowledgements/device").updateChildren(mapOf("state" to "FAILED", "error" to "Could not persist revision", "updatedAt" to ServerValue.TIMESTAMP))
+                    return
+                }
+                ref.child("acknowledgements/device").updateChildren(mapOf("appliedRevision" to revision, "state" to "APPLIED", "updatedAt" to ServerValue.TIMESTAMP, "deviceId" to id))
+                RemoteService.instance?.refreshPhysicalBlock()
+                RemoteService.instance?.refreshKioskTarget()
+            }
+            override fun onCancelled(error: DatabaseError) {
+                ref.child("acknowledgements/device").updateChildren(mapOf("state" to "FAILED", "error" to error.message, "updatedAt" to ServerValue.TIMESTAMP))
+            }
+        }
+        ref.addValueEventListener(configurationListener!!)
+    }
+
+    private fun listenCommands() {
+        commandListener = object : ChildEventListener {
+            override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) = receiveCommand(snapshot)
+            override fun onChildChanged(snapshot: DataSnapshot, previousChildName: String?) = Unit
+            override fun onChildRemoved(snapshot: DataSnapshot) = Unit
+            override fun onChildMoved(snapshot: DataSnapshot, previousChildName: String?) = Unit
+            override fun onCancelled(error: DatabaseError) { setStatus("Command listener error: ${error.message}") }
+        }
+        commandRef.addChildEventListener(commandListener!!)
+    }
+
+    private fun receiveCommand(snapshot: DataSnapshot) {
+        lastActivity = System.currentTimeMillis()
+        val commandId = snapshot.key ?: return
+        val state = snapshot.child("state").getValue(String::class.java)?.uppercase().orEmpty()
+        if (state in setOf("SUCCESS", "FAILED", "EXPIRED", "CANCELLED")) return
+        if (handled.contains(commandId)) return
+        if (commandPrefs.getBoolean(commandId, false)) { handled.add(commandId); replayResult(commandId); return }
+        val command = snapshot.child("command").getValue(String::class.java)?.trim()?.uppercase().orEmpty()
+        val argument = snapshot.child("argument").getValue(String::class.java).orEmpty()
+        if (command.isBlank()) { handled.add(commandId); finishCommand(commandId, false, "Empty command"); return }
+        commandRef.child(commandId).updateChildren(mapOf("state" to "RECEIVED", "receivedAt" to ServerValue.TIMESTAMP))
+        val created = snapshot.child("createdAt").getValue(Long::class.java) ?: 0L
+        val fallback = created.takeIf { it > 0 }?.plus(if (command in SHORT_LIVED) SHORT_EXPIRY_MS else LONG_EXPIRY_MS)
+        val expiry = snapshot.child("expiresAt").getValue(Long::class.java) ?: fallback
+        if (expiry != null && System.currentTimeMillis() > expiry) { handled.add(commandId); finishCommand(commandId, false, "Command expired before delivery"); return }
+        if (command == "APP_LIST_REFRESH") {
+            handled.add(commandId)
+            deviceRef.child("installedApps").setValue(queryInstalledApps()).addOnCompleteListener { task ->
+                finishCommand(commandId, task.isSuccessful, if (task.isSuccessful) "Installed app inventory refreshed" else "Inventory refresh failed: ${task.exception?.message}")
+            }
+            return
+        }
+        handled.add(commandId)
+        commandPrefs.edit().putBoolean(commandId, true).apply()
+        commandRef.child(commandId).updateChildren(mapOf("state" to "RUNNING", "startedAt" to ServerValue.TIMESTAMP))
+        main.post {
+            try { executeCommand(command, argument) { ok, message -> finishCommand(commandId, ok, message) } }
+            catch (e: Exception) { finishCommand(commandId, false, "Executor crashed: ${e.message ?: e.javaClass.simpleName}") }
+        }
+    }
+
+    private fun replayResult(commandId: String) {
+        resultRef.child(commandId).get().addOnSuccessListener { previous ->
+            if (!previous.exists()) return@addOnSuccessListener
+            val priorOk = previous.child("ok").getValue(Boolean::class.java) == true
+            val priorMessage = previous.child("message").getValue(String::class.java).orEmpty()
+            commandRef.child(commandId).updateChildren(mapOf("state" to if (priorOk) "SUCCESS" else "FAILED", "deduplicated" to true, "result" to priorMessage))
+        }
+    }
+
+    private fun finishCommand(commandId: String, ok: Boolean, message: String) {
+        val state = if (ok) "SUCCESS" else "FAILED"
+        resultRef.child(commandId).setValue(mapOf("commandId" to commandId, "ok" to ok, "state" to state, "message" to message, "completedAt" to ServerValue.TIMESTAMP))
+        commandRef.child(commandId).updateChildren(mapOf("state" to state, "result" to message, "completedAt" to ServerValue.TIMESTAMP))
+        setStatus(if (ok) "Last command succeeded" else "Last command failed: $message")
+    }
+
+    private fun listenConnection() {
+        connectionListener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                val connected = snapshot.getValue(Boolean::class.java) == true
+                firebaseConnected = connected
+                presenceReady = false
+                if (!connected) return
+                lastActivity = System.currentTimeMillis()
+                deviceRef.onDisconnect().updateChildren(mapOf(
+                    "online" to false,
+                    "status" to "OFFLINE · Firebase connection lost",
+                    "disconnectedAt" to ServerValue.TIMESTAMP
+                )).addOnCompleteListener { task ->
+                    if (task.isSuccessful && started && firebaseConnected) {
+                        presenceReady = true
+                        deviceRef.updateChildren(mapOf(
+                            "online" to true,
+                            "status" to "ONLINE · Firebase connected",
+                            "lastSeen" to ServerValue.TIMESTAMP,
+                            "connectedAt" to ServerValue.TIMESTAMP
+                        )).addOnCompleteListener { write ->
+                            if (write.isSuccessful) lastActivity = System.currentTimeMillis()
+                        }
+                    }
+                }
+            }
+            override fun onCancelled(error: DatabaseError) { firebaseConnected = false; presenceReady = false }
+        }
+        databaseRoot.child(".info/connected").addValueEventListener(connectionListener!!)
+    }
+
+    private fun setStatus(message: String) {
+        if (!started || !firebaseConnected) return
+        val now = System.currentTimeMillis()
+        if (message == lastStatus && now - lastStatusAt < 5000) return
+        if (now - lastStatusAt < 2000) return
+        lastStatus = message
+        lastStatusAt = now
+        deviceRef.child("status").setValue(message)
+    }
+}
+
+/** Foreground anchor. Every type below is fully qualified so no import is required. */
+class AppPilotBridgeService : android.app.Service() {
+    companion object {
+        @Volatile private var running = false
+        fun start(context: Context) {
+            if (running) return
+            val intent = android.content.Intent(context, AppPilotBridgeService::class.java)
+            try {
+                if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent) else context.startService(intent)
+            } catch (_: Exception) {}
+        }
+        fun stop(context: Context) {
+            try { context.stopService(android.content.Intent(context, AppPilotBridgeService::class.java)) } catch (_: Exception) {}
+        }
+    }
+
+    override fun onBind(intent: android.content.Intent?): android.os.IBinder? = null
+
+    override fun onStartCommand(intent: android.content.Intent?, flags: Int, startId: Int): Int {
+        running = true
+        val nm = getSystemService(NOTIFICATION_SERVICE) as android.app.NotificationManager
+        if (Build.VERSION.SDK_INT >= 26) {
+            nm.createNotificationChannel(android.app.NotificationChannel("bridge", "Command channel", android.app.NotificationManager.IMPORTANCE_MIN))
+        }
+        val pi = android.app.PendingIntent.getActivity(
+            this, 91, android.content.Intent(this, MainActivity::class.java),
+            android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val builder: android.app.Notification.Builder =
+            if (Build.VERSION.SDK_INT >= 26) android.app.Notification.Builder(this, "bridge")
+            else @Suppress("DEPRECATION") android.app.Notification.Builder(this)
+        val n = builder.setSmallIcon(R.drawable.ic_cast)
+            .setContentTitle("Kita connected")
+            .setContentText("Remote command channel active")
+            .setOngoing(true)
+            .setContentIntent(pi)
+            .build()
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(91, n, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(91, n)
+        }
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        running = false
+        super.onDestroy()
+    }
+}
