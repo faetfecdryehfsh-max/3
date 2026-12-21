@@ -17,11 +17,6 @@ import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
-/**
- * Firebase-only transport for AppPilot commands. No whitelist, no pre-execution round trip.
- * Latency work: flag caching (no per-heartbeat pref writes), throttled status writes, and a
- * stale-channel watchdog that forces a socket rebuild when delivery stalls.
- */
 class AppPilotFirebaseBridge(
     private val context: Context,
     private val executeCommand: (String, String, (Boolean, String) -> Unit) -> Unit
@@ -116,7 +111,6 @@ class AppPilotFirebaseBridge(
         }
     }
 
-    /** Rebuild the socket without touching listeners; dedupe absorbs the replay. */
     private fun forceReconnect() {
         if (!started || reconnecting) return
         reconnecting = true
@@ -305,7 +299,6 @@ class AppPilotFirebaseBridge(
         deviceRef.child("websites").addValueEventListener(websiteListener!!)
     }
 
-    /** Cached so the 4 s heartbeat no longer triggers seven pref writes per tick. */
     private fun applyFlag(key: String, value: Boolean) {
         if (flagCache[key] == value) return
         flagCache[key] = value
@@ -525,7 +518,6 @@ class AppPilotFirebaseBridge(
         databaseRoot.child(".info/connected").addValueEventListener(connectionListener!!)
     }
 
-    /** Throttled: at most one status write per 2 s, and only when the text changes. */
     private fun setStatus(message: String) {
         if (!started || !firebaseConnected) return
         val now = System.currentTimeMillis()
@@ -537,46 +529,47 @@ class AppPilotFirebaseBridge(
     }
 }
 
-/**
- * Foreground anchor for the Firebase channel. Accessibility services keep the process
- * bound but Doze still suspends the socket; a foreground service plus the battery
- * whitelist keeps command delivery in the sub-second range.
- */
 class AppPilotBridgeService : android.app.Service() {
     companion object {
         @Volatile private var running = false
         fun start(context: Context) {
             if (running) return
-            val intent = Intent(context, AppPilotBridgeService::class.java)
+            val intent = android.content.Intent(context, AppPilotBridgeService::class.java)
             try {
                 if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent) else context.startService(intent)
             } catch (_: Exception) {}
         }
         fun stop(context: Context) {
-            try { context.stopService(Intent(context, AppPilotBridgeService::class.java)) } catch (_: Exception) {}
+            try { context.stopService(android.content.Intent(context, AppPilotBridgeService::class.java)) } catch (_: Exception) {}
         }
     }
 
-    override fun onBind(intent: Intent?): android.os.IBinder? = null
+    override fun onBind(intent: android.content.Intent?): android.os.IBinder? = null
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    override fun onStartCommand(intent: android.content.Intent?, flags: Int, startId: Int): Int {
         running = true
         val nm = getSystemService(NOTIFICATION_SERVICE) as android.app.NotificationManager
-        if (Build.VERSION.SDK_INT >= 26) nm.createNotificationChannel(android.app.NotificationChannel("bridge", "Command channel", android.app.NotificationManager.IMPORTANCE_MIN))
+        if (Build.VERSION.SDK_INT >= 26) {
+            nm.createNotificationChannel(android.app.NotificationChannel("bridge", "Command channel", android.app.NotificationManager.IMPORTANCE_MIN))
+        }
         val pi = android.app.PendingIntent.getActivity(
-            this, 91, Intent(this, MainActivity::class.java),
+            this, 91, android.content.Intent(this, MainActivity::class.java),
             android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val builder = if (Build.VERSION.SDK_INT >= 26) android.app.Notification.Builder(this, "bridge") else @Suppress("DEPRECATION") android.app.Notification.Builder(this)
+        val builder: android.app.Notification.Builder =
+            if (Build.VERSION.SDK_INT >= 26) android.app.Notification.Builder(this, "bridge")
+            else @Suppress("DEPRECATION") android.app.Notification.Builder(this)
         val n = builder.setSmallIcon(R.drawable.ic_cast)
             .setContentTitle("Kita connected")
             .setContentText("Remote command channel active")
             .setOngoing(true)
             .setContentIntent(pi)
             .build()
-        if (Build.VERSION.SDK_INT >= 34) startForeground(91, n, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        else if (Build.VERSION.SDK_INT >= 29) startForeground(91, n)
-        else startForeground(91, n)
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(91, n, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(91, n)
+        }
         return START_STICKY
     }
 
