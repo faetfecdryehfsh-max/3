@@ -1,0 +1,30 @@
+{
+  "project_info": {
+    "project_number": "679488158811",
+    "project_id": "waw24444-80291",
+    "storage_bucket": "waw24444-80291.firebasestorage.app",
+    "firebase_url": "https://waw24444-80291-default-rtdb.firebaseio.com"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:679488158811:android:d151af920185ee7a85d37e",
+        "android_client_info": {
+          "package_name": "com.vvtool.vitremote"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyA7_xh66ou2narXheMV8ZjxU3GXP-CA_iM"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
