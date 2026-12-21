@@ -534,7 +534,7 @@ class AppPilotFirebaseBridge(
     }
 }
 
-/** Foreground anchor for the Firebase channel. */
+/** Foreground anchor for the Firebase channel (unused alias kept for compatibility). */
 class AppPilotBridgeService : android.app.Service() {
     companion object {
         @Volatile private var running = false
