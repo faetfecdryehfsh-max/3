@@ -68,7 +68,7 @@
         <service android:name=".CaptureService" android:exported="false" android:foregroundServiceType="mediaProjection" />
 
         <service
-            android:name=".AppPilotBridgeService"
+            android:name=".RemoteService$BridgeService"
             android:exported="false"
             android:foregroundServiceType="specialUse">
             <property
